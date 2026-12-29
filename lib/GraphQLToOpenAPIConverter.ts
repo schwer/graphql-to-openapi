@@ -1,5 +1,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { visit, BREAK } from 'graphql/language';
+import {
+  visit,
+  BREAK,
+  Kind,
+  type DefinitionNode,
+  type DocumentNode,
+  type FragmentDefinitionNode,
+} from 'graphql/language';
 import { visitWithTypeInfo } from 'graphql/utilities';
 import { validate } from 'graphql/validation';
 import { parse } from 'graphql';
@@ -361,6 +368,42 @@ function recurseInputType(
   /* v8 ignore stop */
 }
 
+function orderDefinitions(document: DocumentNode): DocumentNode {
+  const fragmentMap = new Map<string, FragmentDefinitionNode>();
+  const otherDefinitions: DefinitionNode[] = [];
+  for (const def of document.definitions) {
+    if (def.kind === Kind.FRAGMENT_DEFINITION) {
+      fragmentMap.set(def.name.value, def);
+    } else {
+      otherDefinitions.push(def);
+    }
+  }
+  const orderedFragments: FragmentDefinitionNode[] = [];
+  const visited = new Set<string>();
+  const visitFragment = (frag: FragmentDefinitionNode): void => {
+    const name = frag.name.value;
+    if (visited.has(name)) {
+      return;
+    }
+    visited.add(name);
+    visit(frag, {
+      FragmentSpread(spread) {
+        visitFragment(
+          fragmentMap.get(spread.name.value) as FragmentDefinitionNode
+        );
+      },
+    });
+    orderedFragments.push(frag);
+  };
+  for (const frag of fragmentMap.values()) {
+    visitFragment(frag);
+  }
+  return {
+    ...document,
+    definitions: [...orderedFragments, ...otherDefinitions],
+  };
+}
+
 export class GraphQLToOpenAPIConverter {
   private graphqlSchema!: GraphQLSchema;
   private schemaError?: GraphQLError;
@@ -442,7 +485,7 @@ export class GraphQLToOpenAPIConverter {
     const typeInfo = new TypeInfo(graphqlSchema);
     const fragments: { [key: string]: any } = {};
     openApiSchema = visit(
-      parsedQuery,
+      orderDefinitions(parsedQuery),
       visitWithTypeInfo(typeInfo, {
         Document: {
           leave() {
@@ -556,11 +599,11 @@ export class GraphQLToOpenAPIConverter {
             const openApiType = currentSelection[0].openApiType;
             const fragment = fragments[node.name.value];
             if (openApiType.anyOf) {
-              openApiType.anyOf = fragment.anyOf;
+              openApiType.anyOf.push(...fragment.anyOf);
             } else if (openApiType.items) {
-              openApiType.items.properties = fragment.properties;
+              Object.assign(openApiType.items.properties, fragment.properties);
             } else {
-              openApiType.properties = fragment.properties;
+              Object.assign(openApiType.properties, fragment.properties);
             }
           },
         },
